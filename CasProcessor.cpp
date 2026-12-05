@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <tchar.h>
 #include <shlwapi.h>
+#include <uxtheme.h>
 #define TVTEST_PLUGIN_CLASS_IMPLEMENT
 #include "TVTestPlugin.h"
 #include "TVTestInterface.h"
@@ -9,6 +10,14 @@
 #include "resource.h"
 
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "uxtheme.lib")
+
+
+// ダークモード対応用
+// TVTest 本体からダークモードの状態を取得し、プロパティページに適用するために使う
+class CPropertyPage;
+static TVTest::CTVTestApp *g_pApp = nullptr;
+static CPropertyPage *g_pPropertyPage = nullptr;
 
 
 
@@ -758,6 +767,7 @@ class __declspec(uuid("781F8C21-18C6-4867-AD7D-73C954199CBA")) CPropertyPage
 {
 public:
 	CPropertyPage();
+	void ApplyDarkMode();
 
 // IUnknown
 	STDMETHODIMP QueryInterface(REFIID riid, void **ppvObject) override;
@@ -786,11 +796,15 @@ private:
 	HWND m_hwnd;
 	HWND m_hwndParking;
 	bool m_fDirty;
+	bool m_fDarkMode;
+	HBRUSH m_hDarkFaceBrush;
+	HBRUSH m_hDarkBackBrush;
 
 	~CPropertyPage();
 	bool LoadPage(HWND hwndParent);
 	HWND GetParkingWindow();
 	void MakeDirty();
+	static BOOL CALLBACK DarkModeEnumProc(HWND hwnd, LPARAM lParam);
 	void UpdateControls();
 	void BenchmarkTest();
 	static INT_PTR CALLBACK DlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
@@ -809,12 +823,22 @@ CPropertyPage::CPropertyPage()
 	, m_hwnd(nullptr)
 	, m_hwndParking(nullptr)
 	, m_fDirty(false)
+	, m_fDarkMode(false)
+	, m_hDarkFaceBrush(nullptr)
+	, m_hDarkBackBrush(nullptr)
 {
+	g_pPropertyPage = this;
 }
 
 
 CPropertyPage::~CPropertyPage()
 {
+	if (g_pPropertyPage == this)
+		g_pPropertyPage = nullptr;
+	if (m_hDarkFaceBrush != nullptr)
+		::DeleteObject(m_hDarkFaceBrush);
+	if (m_hDarkBackBrush != nullptr)
+		::DeleteObject(m_hDarkBackBrush);
 	if (m_hwnd != nullptr)
 		::DestroyWindow(m_hwnd);
 	if (m_hwndParking != nullptr)
@@ -935,6 +959,8 @@ STDMETHODIMP CPropertyPage::Show(UINT nCmdShow)
 	if (m_hwnd == nullptr)
 		return E_UNEXPECTED;
 
+	ApplyDarkMode();
+
 	::ShowWindow(m_hwnd, nCmdShow);
 
 	return S_OK;
@@ -1025,6 +1051,75 @@ HWND CPropertyPage::GetParkingWindow()
 	}
 
 	return m_hwndParking;
+}
+
+
+BOOL CALLBACK CPropertyPage::DarkModeEnumProc(HWND hwnd, LPARAM lParam)
+{
+	const bool fDark = lParam != 0;
+
+	if (g_pApp == nullptr)
+		return TRUE;
+
+	TCHAR szClassName[64];
+	if (::GetClassName(hwnd, szClassName, 64) < 1) {
+		g_pApp->SetWindowDarkMode(hwnd, fDark);
+		return TRUE;
+	}
+
+	if (::lstrcmpi(szClassName, TEXT("COMBOBOX")) == 0) {
+		// コンボボックスは Explorer テーマでは暗くならないため、
+		// 本体のダイアログ(Dialog.cpp)と同様に DarkMode_CFD テーマを使う
+		::SetWindowTheme(hwnd, fDark ? L"DarkMode_CFD" : nullptr, nullptr);
+		COMBOBOXINFO cbi;
+		cbi.cbSize = sizeof(COMBOBOXINFO);
+		if (::GetComboBoxInfo(hwnd, &cbi)) {
+			if (cbi.hwndList != nullptr)
+				g_pApp->SetWindowDarkMode(cbi.hwndList, fDark);
+			if (cbi.hwndItem != nullptr)
+				::SetWindowTheme(cbi.hwndItem, fDark ? L"DarkMode_CFD" : nullptr, nullptr);
+		}
+		return TRUE;
+	}
+
+	if (::lstrcmpi(szClassName, TEXT("EDIT")) == 0) {
+		::SetWindowTheme(hwnd,
+			fDark ? (((::GetWindowLong(hwnd, GWL_STYLE) & ES_MULTILINE) == 0) ? L"DarkMode_CFD" : L"DarkMode_Explorer") : nullptr,
+			nullptr);
+		return TRUE;
+	}
+
+	g_pApp->SetWindowDarkMode(hwnd, fDark);
+	return TRUE;
+}
+
+
+void CPropertyPage::ApplyDarkMode()
+{
+	if (m_hwnd == nullptr || g_pApp == nullptr)
+		return;
+
+	// 設定ダイアログのダークモード状態に合わせる
+	const bool fDark =
+		(g_pApp->GetDarkModeStatus() & TVTest::DARK_MODE_STATUS_DIALOG_DARK) != 0;
+
+	m_fDarkMode = fDark;
+
+	if (fDark) {
+		// 本体のダイアログと同じ配色(Dialog.cpp の DarkColorScheme)のブラシを用意する
+		// 背景色は DlgProc の WM_CTLCOLOR* 処理で使う
+		if (m_hDarkFaceBrush == nullptr)
+			m_hDarkFaceBrush = ::CreateSolidBrush(RGB(56, 56, 56));
+		if (m_hDarkBackBrush == nullptr)
+			m_hDarkBackBrush = ::CreateSolidBrush(RGB(32, 32, 32));
+	}
+
+	g_pApp->SetWindowDarkMode(m_hwnd, fDark);
+
+	// 子コントロールにも適用する
+	::EnumChildWindows(m_hwnd, DarkModeEnumProc, fDark ? 1 : 0);
+
+	::RedrawWindow(m_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 
@@ -1202,6 +1297,7 @@ INT_PTR CALLBACK CPropertyPage::DlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPA
 
 			pThis->m_hwnd = hDlg;
 			::SetProp(hDlg, DLG_PROP_NAME, pThis);
+			pThis->ApplyDarkMode();
 			::SendMessage(hDlg, WM_APP_UPDATECONTROLS, 0, 0);
 		}
 		return TRUE;
@@ -1256,6 +1352,42 @@ INT_PTR CALLBACK CPropertyPage::DlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPA
 				pThis->UpdateControls();
 		}
 		return TRUE;
+
+	case WM_CTLCOLORDLG:
+	case WM_CTLCOLORSTATIC:
+	case WM_CTLCOLORBTN:
+	case WM_CTLCOLOREDIT:
+	case WM_CTLCOLORLISTBOX:
+		{
+			CPropertyPage *pThis = GetThis(hDlg);
+
+			if (pThis != nullptr && pThis->m_fDarkMode
+					&& pThis->m_hDarkFaceBrush != nullptr && pThis->m_hDarkBackBrush != nullptr) {
+				// 本体のダイアログ(Dialog.cpp の HandleDarkModeCtlColor)と同様に、
+				// ダイアログやラベルは面の色、編集コントロールやリストは内容の色で塗る
+				bool fFaceColor = true;
+
+				if (uMsg == WM_CTLCOLOREDIT || uMsg == WM_CTLCOLORLISTBOX) {
+					TCHAR szClassName[64];
+					const HWND hwndCtrl = reinterpret_cast<HWND>(lParam);
+					fFaceColor = false;
+					if (::GetClassName(hwndCtrl, szClassName, 64) > 0
+							&& (::lstrcmpi(szClassName, TEXT("COMBOBOX")) == 0
+								|| ::lstrcmpi(szClassName, TEXT("ComboLBox")) == 0))
+						fFaceColor = true;
+				}
+
+				const HDC hdc = reinterpret_cast<HDC>(wParam);
+				::SetTextColor(hdc, RGB(255, 255, 255));
+				if (fFaceColor) {
+					::SetBkColor(hdc, RGB(56, 56, 56));
+					return reinterpret_cast<INT_PTR>(pThis->m_hDarkFaceBrush);
+				}
+				::SetBkColor(hdc, RGB(32, 32, 32));
+				return reinterpret_cast<INT_PTR>(pThis->m_hDarkBackBrush);
+			}
+		}
+		return FALSE;
 
 	case WM_DESTROY:
 		{
@@ -2147,6 +2279,8 @@ public:
 	bool GetPluginInfo(TVTest::PluginInfo *pInfo) override;
 	bool Initialize() override;
 	bool Finalize() override;
+
+	static LRESULT CALLBACK EventCallback(UINT Event, LPARAM lParam1, LPARAM lParam2, void *pClientData);
 };
 
 
@@ -2163,6 +2297,9 @@ bool CCasProcessorPlugin::GetPluginInfo(TVTest::PluginInfo *pInfo)
 
 bool CCasProcessorPlugin::Initialize()
 {
+	g_pApp = m_pApp;
+	m_pApp->SetEventCallback(EventCallback, this);
+
 	TVTest::TSProcessorInfo Info;
 	Info.Size            = sizeof(Info);
 	Info.Flags           = 0;
@@ -2181,7 +2318,23 @@ bool CCasProcessorPlugin::Initialize()
 
 bool CCasProcessorPlugin::Finalize()
 {
+	g_pApp = nullptr;
+
 	return true;
+}
+
+
+LRESULT CALLBACK CCasProcessorPlugin::EventCallback(UINT Event, LPARAM lParam1, LPARAM lParam2, void *pClientData)
+{
+	switch (Event) {
+	case TVTest::EVENT_DARKMODECHANGED:
+		// ダークモードの状態が変わった
+		if (g_pPropertyPage != nullptr)
+			g_pPropertyPage->ApplyDarkMode();
+		return TRUE;
+	}
+
+	return 0;
 }
 
 
